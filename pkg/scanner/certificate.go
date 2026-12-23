@@ -61,39 +61,47 @@ func describeCertificate(cert *x509.Certificate) Certificate {
 	}
 }
 
-// publicKeyAlgorithm falls back to the raw OID because the standard library
-// reports post-quantum keys as unknown.
+// publicKeyAlgorithm classifies the key by its OID first: newer standard
+// libraries parse some post-quantum keys (ML-DSA since Go 1.27) and older
+// ones report them as unknown, so the parsed algorithm cannot be trusted to
+// tell classical from post-quantum.
 func publicKeyAlgorithm(cert *x509.Certificate) (string, bool) {
-	if cert.PublicKeyAlgorithm != x509.UnknownPublicKeyAlgorithm {
-		return cert.PublicKeyAlgorithm.String(), false
-	}
-
 	var spki struct {
 		Algorithm pkix.AlgorithmIdentifier
 		PublicKey asn1.BitString
 	}
-	if _, err := asn1.Unmarshal(cert.RawSubjectPublicKeyInfo, &spki); err != nil {
-		return "unknown", false
-	}
+	_, err := asn1.Unmarshal(cert.RawSubjectPublicKeyInfo, &spki)
 
-	return nameForOID(spki.Algorithm.Algorithm)
+	return classify(err, spki.Algorithm.Algorithm, cert.PublicKeyAlgorithm != x509.UnknownPublicKeyAlgorithm, cert.PublicKeyAlgorithm.String())
 }
 
 func signatureAlgorithm(cert *x509.Certificate) (string, bool) {
-	if cert.SignatureAlgorithm != x509.UnknownSignatureAlgorithm {
-		return cert.SignatureAlgorithm.String(), false
-	}
-
 	var outer struct {
 		TBSCertificate     asn1.RawValue
 		SignatureAlgorithm pkix.AlgorithmIdentifier
 		Signature          asn1.BitString
 	}
-	if _, err := asn1.Unmarshal(cert.Raw, &outer); err != nil {
+	_, err := asn1.Unmarshal(cert.Raw, &outer)
+
+	return classify(err, outer.SignatureAlgorithm.Algorithm, cert.SignatureAlgorithm != x509.UnknownSignatureAlgorithm, cert.SignatureAlgorithm.String())
+}
+
+// classify names an algorithm: a post-quantum OID wins, then the name the
+// standard library gave it, then the raw OID.
+func classify(parseErr error, oid asn1.ObjectIdentifier, known bool, knownName string) (string, bool) {
+	if parseErr == nil {
+		if name, ok := postQuantumSignatureOIDs[oid.String()]; ok {
+			return name, true
+		}
+	}
+	if known {
+		return knownName, false
+	}
+	if parseErr != nil {
 		return "unknown", false
 	}
 
-	return nameForOID(outer.SignatureAlgorithm.Algorithm)
+	return nameForOID(oid)
 }
 
 func nameForOID(oid asn1.ObjectIdentifier) (string, bool) {
