@@ -1,0 +1,6 @@
+.idea/
+.ai/
+/pqscan
+
+# Added by goreleaser init:
+dist/

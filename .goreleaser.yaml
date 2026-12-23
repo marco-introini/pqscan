@@ -1,0 +1,80 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+
+version: 2
+project_name: pqscan
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: pqscan
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    binary: pqscan
+    main: ./main.go
+    ldflags:
+      - -s -w
+      - -X github.com/marco-introini/pqscan/cmd.version={{ .Version }}
+      - -X github.com/marco-introini/pqscan/cmd.commit={{ .ShortCommit }}
+      - -X github.com/marco-introini/pqscan/cmd.date={{ .Date }}
+
+archives:
+  - id: pqscan
+    formats: [tar.gz]
+    name_template: >-
+      {{ .ProjectName }}_
+      {{- title .Os }}_
+      {{- if eq .Arch "amd64" }}x86_64
+      {{- else if eq .Arch "386" }}i386
+      {{- else }}{{ .Arch }}{{ end }}
+      {{- if .Arm }}v{{ .Arm }}{{ end }}
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+
+checksum:
+  name_template: "{{ .ProjectName }}_checksums.txt"
+  algorithm: sha256
+
+homebrew_casks:
+  - name: pqscan
+    ids:
+      - pqscan
+    repository:
+      owner: marco-introini
+      name: homebrew-tap
+    directory: Casks
+    binaries:
+      - pqscan
+    homepage: https://github.com/marco-introini/pqscan
+    description: Check TLS endpoints for post-quantum (ML-KEM) readiness
+    license: MIT
+    commit_author:
+      name: marco-introini
+      email: marco@marcointroini.it
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/pqscan"]
+          end
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+
+release:
+  footer: |
+    ---
+    Released by [GoReleaser](https://github.com/goreleaser/goreleaser).
