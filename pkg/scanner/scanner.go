@@ -64,12 +64,14 @@ type Options struct {
 type Result struct {
 	Target            string        `json:"target"`
 	TLSVersion        string        `json:"tls_version,omitempty"`
+	MinTLSVersion     string        `json:"min_tls_version,omitempty"`
 	CipherSuite       string        `json:"cipher_suite,omitempty"`
 	DefaultGroup      string        `json:"default_group,omitempty"`
 	DefaultGroupIsPQ  bool          `json:"default_group_is_pq"`
 	SupportedPQGroups []string      `json:"supported_pq_groups"`
 	ChainTrusted      bool          `json:"chain_trusted"`
 	ChainError        string        `json:"chain_error,omitempty"`
+	HandshakeError    string        `json:"handshake_error,omitempty"`
 	Chain             []Certificate `json:"chain,omitempty"`
 	Verdict           Verdict       `json:"verdict"`
 	Error             string        `json:"error,omitempty"`
@@ -91,11 +93,25 @@ func Scan(ctx context.Context, target string, opts Options) Result {
 	}
 
 	state, err := handshake(ctx, address, serverName, nil, opts.Timeout)
+	if err != nil && state.Version == 0 && !isDialError(err) {
+		// The Go defaults start at TLS 1.2: a server that only speaks
+		// TLS 1.0 or 1.1 refuses them, so retry with those versions.
+		if legacyState, legacyErr, ok := legacyHandshake(ctx, address, serverName, opts.Timeout); ok {
+			state, err = legacyState, legacyErr
+		}
+	}
 	if err != nil {
-		return failed(result, err)
+		// A server that already chose TLS 1.2 or older cannot offer a
+		// post-quantum key exchange, so a later failure (typically a
+		// required client certificate) does not hide the verdict.
+		if state.Version == 0 || state.Version >= tls.VersionTLS13 {
+			return failed(result, err)
+		}
+		result.HandshakeError = err.Error()
 	}
 
 	result.TLSVersion = tls.VersionName(state.Version)
+	result.MinTLSVersion = tls.VersionName(minVersion(ctx, address, serverName, state.Version, opts.Timeout))
 	result.CipherSuite = tls.CipherSuiteName(state.CipherSuite)
 	result.DefaultGroup = state.CurveID.String()
 	result.DefaultGroupIsPQ = isPostQuantumGroup(state.CurveID)
@@ -156,6 +172,8 @@ func normaliseTarget(target string) (address, host string, err error) {
 // defaults are offered, which already prefer X25519MLKEM768 over X25519.
 // Certificates are not verified here: the chain is checked separately so that
 // an untrusted certificate does not hide the key exchange results.
+// When the handshake fails the state reached so far is returned with the
+// error: Version is non-zero once the server has answered with a ServerHello.
 func handshake(ctx context.Context, address, serverName string, groups []tls.CurveID, timeout time.Duration) (tls.ConnectionState, error) {
 	config := &tls.Config{
 		ServerName:         serverName,
@@ -166,21 +184,94 @@ func handshake(ctx context.Context, address, serverName string, groups []tls.Cur
 		config.MinVersion = tls.VersionTLS13
 	}
 
-	dialer := &tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: timeout},
-		Config:    config,
-	}
+	return dial(ctx, address, config, timeout)
+}
 
+// dial connects to address and runs a TLS handshake with config. The state
+// reached so far is returned even when the handshake fails.
+func dial(ctx context.Context, address string, config *tls.Config, timeout time.Duration) (tls.ConnectionState, error) {
 	handshakeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	conn, err := dialer.DialContext(handshakeCtx, "tcp", address)
+	dialer := &net.Dialer{Timeout: timeout}
+	rawConn, err := dialer.DialContext(handshakeCtx, "tcp", address)
 	if err != nil {
 		return tls.ConnectionState{}, err
 	}
+
+	conn := tls.Client(rawConn, config)
 	defer conn.Close()
 
-	return conn.(*tls.Conn).ConnectionState(), nil
+	err = conn.HandshakeContext(handshakeCtx)
+
+	return conn.ConnectionState(), err
+}
+
+// ProbedVersions lists, from oldest to newest, the protocol versions tried when
+// looking for the minimum one a server accepts. SSL 3.0 is not included: Go
+// cannot speak it.
+var ProbedVersions = []uint16{
+	tls.VersionTLS10,
+	tls.VersionTLS11,
+	tls.VersionTLS12,
+	tls.VersionTLS13,
+}
+
+// minVersion returns the oldest protocol version the server accepts, trying
+// one version at a time below negotiated, the version of the default
+// handshake.
+func minVersion(ctx context.Context, address, serverName string, negotiated uint16, timeout time.Duration) uint16 {
+	for _, version := range ProbedVersions {
+		if version >= negotiated {
+			break
+		}
+
+		// A failure after the ServerHello (for example a required client
+		// certificate) still means the version was accepted.
+		if state, _ := dial(ctx, address, singleVersionConfig(serverName, version), timeout); state.Version == version {
+			return version
+		}
+	}
+
+	return negotiated
+}
+
+// legacyHandshake looks for the newest of TLS 1.1 and TLS 1.0 that the server
+// accepts. ok is false when it accepts neither.
+func legacyHandshake(ctx context.Context, address, serverName string, timeout time.Duration) (tls.ConnectionState, error, bool) {
+	for _, version := range []uint16{tls.VersionTLS11, tls.VersionTLS10} {
+		state, err := dial(ctx, address, singleVersionConfig(serverName, version), timeout)
+		if state.Version == version {
+			return state, err, true
+		}
+	}
+
+	return tls.ConnectionState{}, nil, false
+}
+
+// singleVersionConfig offers only version, with every cipher suite Go knows,
+// insecure ones included, so that legacy servers are not missed.
+func singleVersionConfig(serverName string, version uint16) *tls.Config {
+	suites := make([]uint16, 0)
+	for _, suite := range append(tls.CipherSuites(), tls.InsecureCipherSuites()...) {
+		suites = append(suites, suite.ID)
+	}
+
+	return &tls.Config{
+		ServerName:         serverName,
+		InsecureSkipVerify: true, //nolint:gosec // only the protocol version matters here
+		MinVersion:         version,
+		MaxVersion:         version,
+		CipherSuites:       suites,
+	}
+}
+
+// isDialError reports whether err comes from opening the TCP connection, in
+// which case retrying with other TLS versions is pointless.
+func isDialError(err error) bool {
+	var opErr *net.OpError
+
+	return errors.As(err, &opErr) && opErr.Op == "dial"
 }
 
 func isPostQuantumGroup(group tls.CurveID) bool {

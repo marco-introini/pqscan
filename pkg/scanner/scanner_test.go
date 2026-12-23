@@ -58,6 +58,83 @@ func TestScanUntrustedCertificateStillReportsKeyExchange(t *testing.T) {
 	}
 }
 
+func startMutualTLS12Server(t *testing.T) string {
+	t.Helper()
+
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	server.TLS = &tls.Config{MaxVersion: tls.VersionTLS12, ClientAuth: tls.RequireAnyClientCert}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	return strings.TrimPrefix(server.URL, "https://")
+}
+
+func TestScanMutualTLS12ServerIsNotReady(t *testing.T) {
+	result := Scan(context.Background(), startMutualTLS12Server(t), Options{Timeout: 2 * time.Second})
+
+	if result.Verdict != VerdictNotReady {
+		t.Fatalf("verdict = %q, want %q (error: %s)", result.Verdict, VerdictNotReady, result.Error)
+	}
+	if result.TLSVersion != "TLS 1.2" {
+		t.Errorf("TLS version = %q, want TLS 1.2", result.TLSVersion)
+	}
+	if result.MinTLSVersion != "TLS 1.2" {
+		t.Errorf("minimum TLS version = %q, want TLS 1.2", result.MinTLSVersion)
+	}
+	if len(result.Chain) == 0 {
+		t.Error("expected the certificate chain to be described")
+	}
+}
+
+func TestScanReportsMinimumTLSVersion(t *testing.T) {
+	tests := []struct {
+		name       string
+		minVersion uint16
+		want       string
+	}{
+		{name: "Go default", want: "TLS 1.2"},
+		{name: "legacy TLS 1.0", minVersion: tls.VersionTLS10, want: "TLS 1.0"},
+		{name: "TLS 1.3 only", minVersion: tls.VersionTLS13, want: "TLS 1.3"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+			server.TLS = &tls.Config{MinVersion: test.minVersion}
+			server.StartTLS()
+			t.Cleanup(server.Close)
+
+			result := Scan(context.Background(), strings.TrimPrefix(server.URL, "https://"), Options{Timeout: 2 * time.Second})
+
+			if result.MinTLSVersion != test.want {
+				t.Fatalf("minimum TLS version = %q, want %q (error: %s)", result.MinTLSVersion, test.want, result.Error)
+			}
+		})
+	}
+}
+
+func TestScanLegacyOnlyServerIsNotReady(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	server.TLS = &tls.Config{MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS11}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	result := Scan(context.Background(), strings.TrimPrefix(server.URL, "https://"), Options{Timeout: 2 * time.Second})
+
+	if result.Verdict != VerdictNotReady {
+		t.Fatalf("verdict = %q, want %q (error: %s)", result.Verdict, VerdictNotReady, result.Error)
+	}
+	if result.TLSVersion != "TLS 1.1" {
+		t.Errorf("TLS version = %q, want TLS 1.1", result.TLSVersion)
+	}
+	if result.MinTLSVersion != "TLS 1.0" {
+		t.Errorf("minimum TLS version = %q, want TLS 1.0", result.MinTLSVersion)
+	}
+	if len(result.Chain) == 0 {
+		t.Error("expected the certificate chain to be described")
+	}
+}
+
 func TestScanUnreachableTargetIsError(t *testing.T) {
 	result := Scan(context.Background(), "127.0.0.1:1", Options{Timeout: time.Second})
 

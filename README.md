@@ -9,6 +9,7 @@ $ pqscan scan example.com
 Target                example.com
 Verdict               READY
 TLS version           TLS 1.3
+Minimum TLS version   TLS 1.2
 Cipher suite          TLS_AES_128_GCM_SHA256
 Default key exchange  X25519MLKEM768  (post-quantum)
 PQ groups supported   X25519MLKEM768
@@ -35,6 +36,7 @@ pqscan answers the first practical questions of a migration plan:
 - Detects the key exchange negotiated with default client settings
 - Probes each post-quantum group on its own: `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `MLKEM1024`
 - Reports TLS version and cipher suite
+- Finds the minimum TLS version the server accepts, flagging TLS 1.0 and 1.1 as deprecated
 - Describes every certificate of the chain: public key and signature algorithm, with ML-DSA (FIPS 204) and SLH-DSA (FIPS 205) recognised by OID
 - Verifies the chain against the system roots, without letting an untrusted certificate hide the key exchange results
 - Scans many endpoints from a file
@@ -121,9 +123,14 @@ pqscan scan --file endpoints.txt
 
 1. A first handshake uses the Go default client settings, which offer `X25519MLKEM768` before classical groups: the group the server picks is the **default key exchange**.
 2. One more TLS 1.3 handshake is made for each post-quantum group, offering only that group: a successful handshake means the server supports it.
-3. The chain is verified separately against the system roots, with the server name as hostname.
+3. To find the **minimum TLS version**, one handshake is made for each version older than the negotiated one, from TLS 1.0 up, offering only that version and every cipher suite Go supports, insecure ones included. The first version the server accepts is reported (`min_tls_version` in JSON). SSL 3.0 is not probed, because Go cannot speak it.
+4. The chain is verified separately against the system roots, with the server name as hostname.
 
 Certificate verification is skipped during the handshakes on purpose, so that internal endpoints with private CAs can still be graded.
+
+A server that only speaks TLS 1.0 or 1.1 refuses the Go defaults, which start at TLS 1.2: the first handshake is then retried with TLS 1.1 and TLS 1.0, and the endpoint is graded `not-ready` instead of `error`.
+
+If the first handshake fails after the server has already chosen TLS 1.2 or older, for example because it requires a client certificate, the endpoint is still graded `not-ready`: post-quantum key exchange needs TLS 1.3. The failure is shown as `Handshake` in the table and as `handshake_error` in JSON.
 
 ## Roadmap
 

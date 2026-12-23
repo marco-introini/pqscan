@@ -52,7 +52,11 @@ func writeTable(w io.Writer, results []scanner.Result) error {
 		}
 
 		fmt.Fprintf(table, "TLS version\t%s\n", result.TLSVersion)
+		fmt.Fprintf(table, "Minimum TLS version\t%s%s\n", result.MinTLSVersion, deprecatedMarker(result.MinTLSVersion))
 		fmt.Fprintf(table, "Cipher suite\t%s\n", result.CipherSuite)
+		if result.HandshakeError != "" {
+			fmt.Fprintf(table, "Handshake\tfailed after negotiation: %s\n", result.HandshakeError)
+		}
 		fmt.Fprintf(table, "Default key exchange\t%s%s\n", result.DefaultGroup, pqMarker(result.DefaultGroupIsPQ))
 		fmt.Fprintf(table, "PQ groups supported\t%s\n", listOrNone(result.SupportedPQGroups))
 		fmt.Fprintf(table, "Chain trusted\t%s\n", trust(result))
@@ -92,4 +96,13 @@ func trust(result scanner.Result) string {
 	}
 
 	return "no: " + result.ChainError
+}
+
+// deprecatedMarker flags TLS 1.0 and 1.1, deprecated by RFC 8996.
+func deprecatedMarker(version string) string {
+	if version == "TLS 1.0" || version == "TLS 1.1" {
+		return "  (deprecated)"
+	}
+
+	return ""
 }
